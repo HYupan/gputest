@@ -10,7 +10,6 @@
 
 namespace {
 
-using HostView = Kokkos::View<double*, Kokkos::HostSpace> ;
 using ProfileClock = std::chrono::steady_clock ;
 
 struct ProfileState {
@@ -72,36 +71,39 @@ constexpr std::array<const char*, kProfileFaceCount> kFaceNames = {
    "col_max"
 } ;
 
-template <std::size_t N>
-auto FillView(HostView view, const std::array<double, N>& values) -> void
-{
-   for (std::size_t i = 0; i < N; ++i) {
-      view(i) = values[i] ;
-   }
-}
-
-template <std::size_t N>
-auto ReadView(const HostView& view) -> std::array<double, N>
-{
-   std::array<double, N> values {} ;
-   for (std::size_t i = 0; i < N; ++i) {
-      values[i] = view(i) ;
-   }
-   return values ;
-}
-
 #if USE_MPI
+template <typename Op>
+constexpr auto ToRuntimeReduceOp(Op) -> RuntimeReduceOp;
+
+template <>
+constexpr auto ToRuntimeReduceOp(KokkosComm::Sum) -> RuntimeReduceOp
+{
+   return RuntimeReduceOp::sum ;
+}
+
+template <>
+constexpr auto ToRuntimeReduceOp(KokkosComm::Min) -> RuntimeReduceOp
+{
+   return RuntimeReduceOp::min ;
+}
+
+template <>
+constexpr auto ToRuntimeReduceOp(KokkosComm::Max) -> RuntimeReduceOp
+{
+   return RuntimeReduceOp::max ;
+}
+
 template <std::size_t N, typename Op>
 auto AllreduceArray(const std::array<double, N>& local,
                     Op op,
                     const char* sendName,
                     const char* recvName) -> std::array<double, N>
 {
-   HostView send(sendName, N) ;
-   HostView recv(recvName, N) ;
-   FillView(send, local) ;
-   KokkosComm::Experimental::allreduce(WorldComm(), send, recv, op).wait() ;
-   return ReadView<N>(recv) ;
+   (void)sendName ;
+   (void)recvName ;
+   auto values = local ;
+   AllreduceHostDoubleBuffer(values.data(), static_cast<int>(N), ToRuntimeReduceOp(op)) ;
+   return values ;
 }
 #endif
 

@@ -105,12 +105,31 @@ void CalcTimeConstraintsForElems(Domain& domain) {
 #if USE_MPI
    /* Reduce local courant/hydro constraints to global minimum across all ranks.
       Each rank's local domain may have a different limiting element. */
-   g_comm.dt_send_pair(0) = dtc ;
-   g_comm.dt_send_pair(1) = dth ;
    ProfileScope dtAllreduceTimer(ProfileTimer::dt_allreduce, false) ;
-   KokkosComm::Experimental::allreduce(WorldComm(), g_comm.dt_send_pair,
-                                       g_comm.dt_recv_pair, KokkosComm::Min{}).wait() ;
-   domain.dtcourant() = g_comm.dt_recv_pair(0) ;
-   domain.dthydro()   = g_comm.dt_recv_pair(1) ;
+#ifdef KOKKOS_ENABLE_CUDA
+   if (RuntimeSupportsGpuDirect()) {
+      auto dt_pair_d = g_comm.dt_send_pair_d ;
+      Kokkos::parallel_for(
+         "StoreDtPairDevice", 1,
+         KOKKOS_LAMBDA(const int) {
+            dt_pair_d(0) = dtc ;
+            dt_pair_d(1) = dth ;
+         }
+      ) ;
+      AllreduceMinDeviceBuffer(dt_pair_d.data(), 2) ;
+      auto dt_pair_h =
+         Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, dt_pair_d) ;
+      domain.dtcourant() = dt_pair_h(0) ;
+      domain.dthydro()   = dt_pair_h(1) ;
+   } else
+#endif
+   {
+      g_comm.dt_send_pair(0) = dtc ;
+      g_comm.dt_send_pair(1) = dth ;
+      KokkosComm::Experimental::allreduce(WorldComm(), g_comm.dt_send_pair,
+                                          g_comm.dt_recv_pair, KokkosComm::Min{}).wait() ;
+      domain.dtcourant() = g_comm.dt_recv_pair(0) ;
+      domain.dthydro()   = g_comm.dt_recv_pair(1) ;
+   }
 #endif
 }

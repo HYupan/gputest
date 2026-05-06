@@ -501,9 +501,11 @@ class Domain {
 // Domain itself stays independent from transport details.
 struct DomainComm {
    using execution_space = Kokkos::DefaultExecutionSpace ;
+   using device_memory_space = typename execution_space::memory_space ;
    using communicator_type =
       KokkosComm::Communicator<KokkosComm::MpiSpace, execution_space> ;
    using request_type = KokkosComm::Request<KokkosComm::MpiSpace> ;
+   using device_buffer_type = Kokkos::View<Real_t*, device_memory_space> ;
    // O-F: use pinned host memory on CUDA builds so PCIe DMA bypasses the
    // driver's internal pageable→pinned copy, improving staging bandwidth 2-4x.
 #ifdef KOKKOS_ENABLE_CUDA
@@ -512,16 +514,34 @@ struct DomainComm {
    using buffer_type = Kokkos::View<Real_t*, Kokkos::HostSpace> ;
 #endif
 
+   enum class CommPath {
+      host_staging,
+      gpu_direct
+   };
+
    std::optional<communicator_type> sbnComm ;
    std::optional<communicator_type> monoqComm ;
+   CommPath commPath = CommPath::host_staging ;
+
+   // Current production path: host-resident staging buffers used by
+   // KokkosComm point-to-point operations.
    buffer_type sendBuf ;
    buffer_type recvBuf ;
+
+   // GPU-direct migration scaffolding: device-resident communication buffers.
+   // These stay unused until individual communication phases are ported from
+   // host staging to CUDA-aware MPI / device-native transport.
+   device_buffer_type sendBuf_d ;
+   device_buffer_type recvBuf_d ;
+
    std::array<request_type, 6> recvRequest ;
    std::array<request_type, 6> sendRequest ;
 
    // Pre-allocated allreduce staging buffers — reused every timestep.
    buffer_type dt_send_pair ;    // CalcTimeConstraints pair (dtcourant, dthydro)
    buffer_type dt_recv_pair ;
+   device_buffer_type dt_send_pair_d ;
+   device_buffer_type dt_recv_pair_d ;
 
    // O-B: pre-allocated allElem host mirrors for MonoQ halo exchange.
    // Avoids per-step cudaMallocHost (CUDA build) or malloc (CPU build).

@@ -30,6 +30,7 @@ DomainComm g_comm ;
 namespace {
 
 using HostBuffer = DomainComm::buffer_type ;
+using DeviceBuffer = DomainComm::device_buffer_type ;
 using HostSlice = Kokkos::View<Real_t*, Kokkos::HostSpace,
                                Kokkos::MemoryTraits<Kokkos::Unmanaged>> ;
 using Request = DomainComm::request_type ;
@@ -44,6 +45,12 @@ struct MonoQExchangeLayout {
    Index_t planeGhostCount = 0 ;
    Index_t rowColGhostBase = 0 ;
    Index_t rowColGhostCount = 0 ;
+} ;
+
+struct SBNExchangeLayout {
+   std::array<int, 6> hasNeighbor {} ;
+   std::array<Index_t, 6> faceSizes {} ;
+   std::array<Index_t, 6> faceOffsets {} ;
 } ;
 
 [[noreturn]] auto CommAbort(const char* message) -> void
@@ -83,6 +90,20 @@ auto MakeSlice(HostBuffer& buffer, Index_t offset, Index_t count) -> HostSlice
    return HostSlice(buffer.data() + offset, count) ;
 }
 
+auto UsingGpuDirectComm() -> bool
+{
+   return g_comm.commPath == DomainComm::CommPath::gpu_direct ;
+}
+
+auto UsingRawMpiTransport() -> bool
+{
+#ifdef KOKKOS_ENABLE_CUDA
+   return RuntimeSupportsGpuDirect() ;
+#else
+   return false ;
+#endif
+}
+
 auto ResetRequests(std::array<Request, 6>& requests) -> void
 {
    for (auto& req : requests) {
@@ -94,7 +115,11 @@ auto WaitFaceSends(const int hasNeighbor[6]) -> void
 {
    for (int face = 0; face < 6; ++face) {
       if (hasNeighbor[face]) {
-         KokkosComm::wait(g_comm.sendRequest[face]) ;
+         if (UsingRawMpiTransport()) {
+            WaitPhaseSend(RuntimeCommPhase::sbn, face) ;
+         } else {
+            KokkosComm::wait(g_comm.sendRequest[face]) ;
+         }
       }
    }
 }
@@ -139,6 +164,238 @@ auto BuildMonoQExchangeLayout(Domain& domain) -> MonoQExchangeLayout
    return layout ;
 }
 
+auto BuildSBNExchangeLayout(Domain& domain) -> SBNExchangeLayout
+{
+   SBNExchangeLayout layout ;
+
+   Index_t nxn = domain.sizeX() + 1 ;
+   Index_t nyn = domain.sizeY() + 1 ;
+   Index_t nzn = domain.sizeZ() + 1 ;
+
+   layout.hasNeighbor = {
+      domain.planeMin(), domain.planeMax(),
+      domain.rowMin(),   domain.rowMax(),
+      domain.colMin(),   domain.colMax()
+   } ;
+
+   layout.faceSizes = {
+      nxn*nyn, nxn*nyn,
+      nxn*nzn, nxn*nzn,
+      nyn*nzn, nyn*nzn
+   } ;
+
+   Index_t offset = 0 ;
+   for (std::size_t face = 0; face < layout.faceSizes.size(); ++face) {
+      layout.faceOffsets[face] = offset ;
+      offset += 3 * layout.faceSizes[face] ;
+   }
+
+   return layout ;
+}
+
+void PackSBNFaceToDeviceBuffer(Domain& domain,
+                               const SBNExchangeLayout& layout,
+                               int face)
+{
+   if (!layout.hasNeighbor[face]) {
+      return ;
+   }
+
+   auto fx_v      = domain.m_nodes.m_fx ;
+   auto fy_v      = domain.m_nodes.m_fy ;
+   auto fz_v      = domain.m_nodes.m_fz ;
+   auto sendBuf_d = g_comm.sendBuf_d ;
+
+   Index_t nx = domain.sizeX() ;
+   Index_t ny = domain.sizeY() ;
+   Index_t nz = domain.sizeZ() ;
+   Index_t nxn = nx + 1 ;
+   Index_t nyn = ny + 1 ;
+   Index_t nzn = nz + 1 ;
+   Index_t offset = layout.faceOffsets[face] ;
+   Index_t n = layout.faceSizes[face] ;
+
+   Kokkos::parallel_for(
+      "PackSBNFaceToDeviceBuffer",
+      Kokkos::RangePolicy<typename DomainComm::execution_space>(0, n),
+      KOKKOS_LAMBDA(Index_t e) {
+         Index_t node = 0 ;
+         if (face == 0) {
+            Index_t j = e / nxn ;
+            Index_t i = e % nxn ;
+            node = j*nxn + i ;
+         } else if (face == 1) {
+            Index_t j = e / nxn ;
+            Index_t i = e % nxn ;
+            node = nz*nyn*nxn + j*nxn + i ;
+         } else if (face == 2) {
+            Index_t k = e / nxn ;
+            Index_t i = e % nxn ;
+            node = k*nyn*nxn + i ;
+         } else if (face == 3) {
+            Index_t k = e / nxn ;
+            Index_t i = e % nxn ;
+            node = k*nyn*nxn + ny*nxn + i ;
+         } else if (face == 4) {
+            Index_t k = e / nyn ;
+            Index_t j = e % nyn ;
+            node = k*nyn*nxn + j*nxn ;
+         } else {
+            Index_t k = e / nyn ;
+            Index_t j = e % nyn ;
+            node = k*nyn*nxn + j*nxn + nx ;
+         }
+
+         sendBuf_d(offset + 3*e    ) = fx_v(node) ;
+         sendBuf_d(offset + 3*e + 1) = fy_v(node) ;
+         sendBuf_d(offset + 3*e + 2) = fz_v(node) ;
+      }
+   ) ;
+}
+
+void UnpackSBNFaceFromDeviceBuffer(Domain& domain,
+                                   const SBNExchangeLayout& layout,
+                                   int face)
+{
+   if (!layout.hasNeighbor[face]) {
+      return ;
+   }
+
+   auto fx_v      = domain.m_nodes.m_fx ;
+   auto fy_v      = domain.m_nodes.m_fy ;
+   auto fz_v      = domain.m_nodes.m_fz ;
+   auto recvBuf_d = g_comm.recvBuf_d ;
+
+   Index_t nx = domain.sizeX() ;
+   Index_t ny = domain.sizeY() ;
+   Index_t nz = domain.sizeZ() ;
+   Index_t nxn = nx + 1 ;
+   Index_t nyn = ny + 1 ;
+   Index_t offset = layout.faceOffsets[face] ;
+   Index_t n = layout.faceSizes[face] ;
+
+   Kokkos::parallel_for(
+      "UnpackSBNFaceFromDeviceBuffer",
+      Kokkos::RangePolicy<typename DomainComm::execution_space>(0, n),
+      KOKKOS_LAMBDA(Index_t e) {
+         Index_t node = 0 ;
+         if (face == 0) {
+            Index_t j = e / nxn ;
+            Index_t i = e % nxn ;
+            node = j*nxn + i ;
+         } else if (face == 1) {
+            Index_t j = e / nxn ;
+            Index_t i = e % nxn ;
+            node = nz*nyn*nxn + j*nxn + i ;
+         } else if (face == 2) {
+            Index_t k = e / nxn ;
+            Index_t i = e % nxn ;
+            node = k*nyn*nxn + i ;
+         } else if (face == 3) {
+            Index_t k = e / nxn ;
+            Index_t i = e % nxn ;
+            node = k*nyn*nxn + ny*nxn + i ;
+         } else if (face == 4) {
+            Index_t k = e / nyn ;
+            Index_t j = e % nyn ;
+            node = k*nyn*nxn + j*nxn ;
+         } else {
+            Index_t k = e / nyn ;
+            Index_t j = e % nyn ;
+            node = k*nyn*nxn + j*nxn + nx ;
+         }
+
+         fx_v(node) += recvBuf_d(offset + 3*e    ) ;
+         fy_v(node) += recvBuf_d(offset + 3*e + 1) ;
+         fz_v(node) += recvBuf_d(offset + 3*e + 2) ;
+      }
+   ) ;
+}
+
+void PackMonoQFaceToDeviceBuffer(Domain& domain,
+                                 const MonoQExchangeLayout& layout,
+                                 int face)
+{
+   if (!layout.hasNeighbor[face]) {
+      return ;
+   }
+
+   auto delv_xi_v   = domain.m_elems.m_delv_xi ;
+   auto delv_eta_v  = domain.m_elems.m_delv_eta ;
+   auto delv_zeta_v = domain.m_elems.m_delv_zeta ;
+   auto sendBuf_d   = g_comm.sendBuf_d ;
+
+   Index_t nx = domain.sizeX() ;
+   Index_t ny = domain.sizeY() ;
+   Index_t nz = domain.sizeZ() ;
+   Index_t offset = layout.faceOffsets[face] ;
+   Index_t n = layout.faceSizes[face] ;
+
+   Kokkos::parallel_for(
+      "PackMonoQFaceToDeviceBuffer",
+      Kokkos::RangePolicy<typename DomainComm::execution_space>(0, n),
+      KOKKOS_LAMBDA(Index_t e) {
+         Index_t elem = 0 ;
+         if (face == 0) {
+            Index_t j = e / nx ;
+            Index_t i = e % nx ;
+            elem = j*nx + i ;
+         } else if (face == 1) {
+            Index_t j = e / nx ;
+            Index_t i = e % nx ;
+            elem = (nz-1)*ny*nx + j*nx + i ;
+         } else if (face == 2) {
+            Index_t k = e / nx ;
+            Index_t i = e % nx ;
+            elem = k*ny*nx + i ;
+         } else if (face == 3) {
+            Index_t k = e / nx ;
+            Index_t i = e % nx ;
+            elem = k*ny*nx + (ny-1)*nx + i ;
+         } else if (face == 4) {
+            Index_t k = e / ny ;
+            Index_t j = e % ny ;
+            elem = k*ny*nx + j*nx ;
+         } else {
+            Index_t k = e / ny ;
+            Index_t j = e % ny ;
+            elem = k*ny*nx + j*nx + (nx-1) ;
+         }
+
+         sendBuf_d(offset + 3*e    ) = delv_xi_v(elem) ;
+         sendBuf_d(offset + 3*e + 1) = delv_eta_v(elem) ;
+         sendBuf_d(offset + 3*e + 2) = delv_zeta_v(elem) ;
+      }
+   ) ;
+}
+
+void UnpackMonoQFaceFromDeviceBuffer(Domain& domain,
+                                     const MonoQExchangeLayout& layout,
+                                     int face)
+{
+   if (!layout.hasNeighbor[face]) {
+      return ;
+   }
+
+   auto delv_xi_v   = domain.m_elems.m_delv_xi ;
+   auto delv_eta_v  = domain.m_elems.m_delv_eta ;
+   auto delv_zeta_v = domain.m_elems.m_delv_zeta ;
+   auto recvBuf_d   = g_comm.recvBuf_d ;
+   Index_t offset   = layout.faceOffsets[face] ;
+   Index_t n        = layout.faceSizes[face] ;
+   Index_t base     = layout.ghostBase[face] ;
+
+   Kokkos::parallel_for(
+      "UnpackMonoQFaceFromDeviceBuffer",
+      Kokkos::RangePolicy<typename DomainComm::execution_space>(0, n),
+      KOKKOS_LAMBDA(Index_t e) {
+         delv_xi_v(base + e)   = recvBuf_d(offset + 3*e    ) ;
+         delv_eta_v(base + e)  = recvBuf_d(offset + 3*e + 1) ;
+         delv_zeta_v(base + e) = recvBuf_d(offset + 3*e + 2) ;
+      }
+   ) ;
+}
+
 auto WaitAndUnpackMonoQFaces(DomainComm::buffer_type dxi_h,
                              DomainComm::buffer_type deta_h,
                              DomainComm::buffer_type dzeta_h,
@@ -154,7 +411,11 @@ auto WaitAndUnpackMonoQFaces(DomainComm::buffer_type dxi_h,
       auto waitStart = std::chrono::steady_clock::now() ;
       {
          ProfileScope commMonoqWaitTimer(ProfileTimer::commmonoq_wait, false) ;
-         KokkosComm::wait(g_comm.recvRequest[face]) ;
+         if (UsingRawMpiTransport()) {
+            WaitPhaseRecv(RuntimeCommPhase::monoq, face) ;
+         } else {
+            KokkosComm::wait(g_comm.recvRequest[face]) ;
+         }
       }
       auto waitElapsed =
          std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart) ;
@@ -173,6 +434,36 @@ auto WaitAndUnpackMonoQFaces(DomainComm::buffer_type dxi_h,
             deta_h(base + e)  = buf[3*e + 1] ;
             dzeta_h(base + e) = buf[3*e + 2] ;
          }
+      }
+   }
+}
+
+auto WaitAndUnpackMonoQFacesDevice(Domain& domain,
+                                   const MonoQExchangeLayout& layout,
+                                   int faceBegin,
+                                   int faceEnd) -> void
+{
+   for (int face = faceBegin; face < faceEnd; ++face) {
+      if (!layout.hasNeighbor[face]) {
+         continue ;
+      }
+
+      auto waitStart = std::chrono::steady_clock::now() ;
+      {
+         ProfileScope commMonoqWaitTimer(ProfileTimer::commmonoq_wait, false) ;
+         WaitMonoQDeviceRecv(face) ;
+      }
+      auto waitElapsed =
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart) ;
+      ProfileAddMonoqRecvWaitFaceSample(static_cast<std::size_t>(face),
+                                        waitElapsed.count()) ;
+      ProfileCompleteMonoqRecvFace(static_cast<std::size_t>(face)) ;
+   }
+
+   {
+      ProfileScope commMonoqUnpackTimer(ProfileTimer::commmonoq_unpack, false) ;
+      for (int face = faceBegin; face < faceEnd; ++face) {
+         UnpackMonoQFaceFromDeviceBuffer(domain, layout, face) ;
       }
    }
 }
@@ -211,7 +502,13 @@ auto WaitMonoQSends(const MonoQExchangeLayout& layout, int faceBegin, int faceEn
       auto waitStart = std::chrono::steady_clock::now() ;
       {
          ProfileScope commMonoqSendWaitTimer(ProfileTimer::commmonoq_send_wait, false) ;
-         KokkosComm::wait(g_comm.sendRequest[face]) ;
+         if (UsingGpuDirectComm()) {
+            WaitMonoQDeviceSend(face) ;
+         } else if (UsingRawMpiTransport()) {
+            WaitPhaseSend(RuntimeCommPhase::monoq, face) ;
+         } else {
+            KokkosComm::wait(g_comm.sendRequest[face]) ;
+         }
       }
       auto waitElapsed =
          std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart) ;
@@ -223,6 +520,26 @@ auto WaitMonoQSends(const MonoQExchangeLayout& layout, int faceBegin, int faceEn
 
 } // namespace
 
+void PrepareMonoQDeviceSendBuffer(Domain& domain)
+{
+   auto layout = BuildMonoQExchangeLayout(domain) ;
+   for (int face = 0; face < 6; ++face) {
+      PackMonoQFaceToDeviceBuffer(domain, layout, face) ;
+   }
+}
+
+void PrepareSBNDeviceSendBuffer(Domain& domain)
+{
+   auto layout = BuildSBNExchangeLayout(domain) ;
+
+   {
+      ProfileScope commSendPackTimer(ProfileTimer::commsend_pack, false) ;
+      for (int face = 0; face < 6; ++face) {
+         PackSBNFaceToDeviceBuffer(domain, layout, face) ;
+      }
+   }
+}
+
 void CommSetup(Domain& domain)
 {
    Index_t nodePlane = (domain.sizeX() + 1) * (domain.sizeY() + 1) ;
@@ -233,12 +550,22 @@ void CommSetup(Domain& domain)
 
    g_comm.sendBuf = HostBuffer("comm_send_buf", bufSize) ;
    g_comm.recvBuf = HostBuffer("comm_recv_buf", bufSize) ;
+   g_comm.commPath = DomainComm::CommPath::host_staging ;
+
+   // Step 1 of the GPU-direct migration keeps the host-staging path active,
+   // but allocates device-resident communication buffers now so later patches
+   // can move one communication phase at a time without changing DomainComm
+   // layout again.
+   g_comm.sendBuf_d = DeviceBuffer("comm_send_buf_d", bufSize) ;
+   g_comm.recvBuf_d = DeviceBuffer("comm_recv_buf_d", bufSize) ;
    ResetRequests(g_comm.recvRequest) ;
    ResetRequests(g_comm.sendRequest) ;
 
    // Pre-allocate allreduce staging buffers (O-A: scalar pair removed).
    g_comm.dt_send_pair = HostBuffer("dt_send_pair", 2) ;
    g_comm.dt_recv_pair = HostBuffer("dt_recv_pair", 2) ;
+   g_comm.dt_send_pair_d = DeviceBuffer("dt_send_pair_d", 2) ;
+   g_comm.dt_recv_pair_d = DeviceBuffer("dt_recv_pair_d", 2) ;
 
    // O-B: pre-allocate allElem host mirrors for MonoQ halo exchange.
    // allElem = numElem + ghost slots on all 6 faces (matches AllocateGradients).
@@ -329,10 +656,15 @@ void CommTeardown()
    ResetRequests(g_comm.sendRequest) ;
    g_comm.sbnComm.reset() ;
    g_comm.monoqComm.reset() ;
+   g_comm.commPath = DomainComm::CommPath::host_staging ;
    g_comm.sendBuf = HostBuffer() ;
    g_comm.recvBuf = HostBuffer() ;
+   g_comm.sendBuf_d = DeviceBuffer() ;
+   g_comm.recvBuf_d = DeviceBuffer() ;
    g_comm.dt_send_pair   = HostBuffer() ;
    g_comm.dt_recv_pair   = HostBuffer() ;
+   g_comm.dt_send_pair_d = DeviceBuffer() ;
+   g_comm.dt_recv_pair_d = DeviceBuffer() ;
    g_comm.monoq_dxi_h    = HostBuffer() ;
    g_comm.monoq_deta_h   = HostBuffer() ;
    g_comm.monoq_dzeta_h  = HostBuffer() ;
@@ -349,6 +681,10 @@ void CommRecv(Domain& domain, int msgType, Index_t fieldCount,
               bool doRecv)
 {
    ResetRequests(g_comm.recvRequest) ;
+   if (UsingRawMpiTransport()) {
+      ResetPhaseRequests(msgType == MSG_COMM_SBN ?
+                         RuntimeCommPhase::sbn : RuntimeCommPhase::monoq) ;
+   }
    if (!doRecv) return ;
 
    auto& comm = PhaseCommunicator(msgType) ;
@@ -378,8 +714,25 @@ void CommRecv(Domain& domain, int msgType, Index_t fieldCount,
             int srcRank = NeighborRank(domain,
                                        offsets[i][0], offsets[i][1], offsets[i][2]) ;
             Index_t count = fieldCount * faceSizes[i] ;
-            auto slice = MakeSlice(g_comm.recvBuf, offset, count) ;
-            g_comm.recvRequest[i] = KokkosComm::recv(comm, slice, srcRank) ;
+#ifdef KOKKOS_ENABLE_CUDA
+            if (UsingGpuDirectComm()) {
+               if (msgType == MSG_MONOQ) {
+                  PostMonoQDeviceRecv(i, g_comm.recvBuf_d.data() + offset, count, srcRank) ;
+               } else {
+                  PostPhaseRecv(RuntimeCommPhase::sbn,
+                                i, g_comm.recvBuf_d.data() + offset, count, srcRank) ;
+               }
+            } else {
+               PostPhaseRecv(msgType == MSG_COMM_SBN ? RuntimeCommPhase::sbn
+                                                     : RuntimeCommPhase::monoq,
+                             i, g_comm.recvBuf.data() + offset, count, srcRank) ;
+            }
+#else
+            {
+               auto slice = MakeSlice(g_comm.recvBuf, offset, count) ;
+               g_comm.recvRequest[i] = KokkosComm::recv(comm, slice, srcRank) ;
+            }
+#endif
             if (msgType == MSG_MONOQ) {
                ProfileMarkMonoqRecvPost(static_cast<std::size_t>(i)) ;
             }
@@ -428,7 +781,7 @@ void CommSend(Domain& domain, int msgType,
          continue ;
       }
 
-      {
+      if (!(UsingGpuDirectComm() && (msgType == MSG_MONOQ || msgType == MSG_COMM_SBN))) {
          ProfileScope commSendPackTimer(ProfileTimer::commsend_pack, false) ;
          Real_t* buf = g_comm.sendBuf.data() + offset ;
          Index_t idx = 0 ;
@@ -476,8 +829,28 @@ void CommSend(Domain& domain, int msgType,
                                   offsets[face][0], offsets[face][1], offsets[face][2]) ;
       {
          ProfileScope commSendPostTimer(ProfileTimer::commsend_post, false) ;
-         auto slice = MakeSlice(g_comm.sendBuf, offset, fieldCount * faceSizes[face]) ;
-         g_comm.sendRequest[face] = KokkosComm::send(comm, slice, dstRank) ;
+#ifdef KOKKOS_ENABLE_CUDA
+         if (UsingGpuDirectComm()) {
+            if (msgType == MSG_MONOQ) {
+               PostMonoQDeviceSend(face, g_comm.sendBuf_d.data() + offset,
+                                   fieldCount * faceSizes[face], dstRank) ;
+            } else {
+               PostPhaseSend(RuntimeCommPhase::sbn, face,
+                             g_comm.sendBuf_d.data() + offset,
+                             fieldCount * faceSizes[face], dstRank) ;
+            }
+         } else {
+            PostPhaseSend(msgType == MSG_COMM_SBN ? RuntimeCommPhase::sbn
+                                                  : RuntimeCommPhase::monoq,
+                          face, g_comm.sendBuf.data() + offset,
+                          fieldCount * faceSizes[face], dstRank) ;
+         }
+#else
+         {
+            auto slice = MakeSlice(g_comm.sendBuf, offset, fieldCount * faceSizes[face]) ;
+            g_comm.sendRequest[face] = KokkosComm::send(comm, slice, dstRank) ;
+         }
+#endif
          if (msgType == MSG_MONOQ) {
             ProfileMarkMonoqSendPost(static_cast<std::size_t>(face)) ;
          }
@@ -509,12 +882,35 @@ void CommSBN(Domain& domain, int fieldCount,
       nyn*nzn, nyn*nzn
    } ;
 
+   if (UsingGpuDirectComm()) {
+      auto layout = BuildSBNExchangeLayout(domain) ;
+      for (int face = 0; face < 6; ++face) {
+         if (!layout.hasNeighbor[face]) {
+            continue ;
+         }
+         {
+            ProfileScope commSbnWaitTimer(ProfileTimer::commsbn_wait, false) ;
+            WaitPhaseRecv(RuntimeCommPhase::sbn, face) ;
+         }
+         {
+            ProfileScope commSbnUnpackTimer(ProfileTimer::commsbn_unpack_add, false) ;
+            UnpackSBNFaceFromDeviceBuffer(domain, layout, face) ;
+         }
+      }
+      WaitFaceSends(layout.hasNeighbor.data()) ;
+      return ;
+   }
+
    Index_t offset = 0 ;
    for (int face = 0; face < 6; ++face) {
       if (hasNeighbor[face]) {
          {
             ProfileScope commSbnWaitTimer(ProfileTimer::commsbn_wait, false) ;
-            KokkosComm::wait(g_comm.recvRequest[face]) ;
+            if (UsingRawMpiTransport()) {
+               WaitPhaseRecv(RuntimeCommPhase::sbn, face) ;
+            } else {
+               KokkosComm::wait(g_comm.recvRequest[face]) ;
+            }
          }
 
          Real_t* buf = g_comm.recvBuf.data() + offset ;
@@ -574,6 +970,11 @@ void CommMonoQRowCol(Domain& domain,
       return ;
    }
 
+   if (UsingGpuDirectComm()) {
+      WaitAndUnpackMonoQFacesDevice(domain, layout, 2, 6) ;
+      return ;
+   }
+
    // dxi_h/deta_h/dzeta_h already contain the host copy of local data from the
    // earlier deep_copy in CalcQForElems; only the row/col ghost slots need to
    // be refreshed here.
@@ -589,6 +990,14 @@ void CommMonoQPlane(Domain& domain,
 {
    auto layout = BuildMonoQExchangeLayout(domain) ;
    bool hasPlaneNeighbor = layout.hasNeighbor[0] || layout.hasNeighbor[1] ;
+
+   if (UsingGpuDirectComm()) {
+      if (hasPlaneNeighbor) {
+         WaitAndUnpackMonoQFacesDevice(domain, layout, 0, 2) ;
+      }
+      WaitMonoQSends(layout, 0, 6) ;
+      return ;
+   }
 
    if (hasPlaneNeighbor) {
       WaitAndUnpackMonoQFaces(dxi_h, deta_h, dzeta_h, layout, 0, 2) ;

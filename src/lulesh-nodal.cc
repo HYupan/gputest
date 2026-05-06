@@ -2,6 +2,7 @@
 #include "lulesh-stress.h"
 #include "lulesh-comm.h"
 #include "lulesh-profile.h"
+#include "lulesh-runtime.h"
 #include <cassert>
 
 /******************************************/
@@ -122,23 +123,31 @@ void LagrangeNodal(Domain& domain)
 
 #if USE_MPI
    // Halo exchange 1: accumulate node forces across subdomain boundaries.
-   // GPU → host, then CommRecv/CommSend/CommSBN, then host → GPU.
    {
       Index_t EN = domain.sizeX() + 1 ;  // edgeNodes
       Index_t dx = EN, dy = EN, dz = EN ;
 
-      // P3: reuse pre-allocated host mirrors — no per-step cudaMallocHost.
-      auto& fx_h = g_comm.sbn_fx_h ;
-      auto& fy_h = g_comm.sbn_fy_h ;
-      auto& fz_h = g_comm.sbn_fz_h ;
+      std::vector<Real_t*> fields ;
+#ifdef KOKKOS_ENABLE_CUDA
+      if (RuntimeSupportsGpuDirect()) {
+         g_comm.commPath = DomainComm::CommPath::gpu_direct ;
+         PrepareSBNDeviceSendBuffer(domain) ;
+      } else
+#endif
       {
-         ProfileScope sbnHostPullTimer(ProfileTimer::sbn_host_pull) ;
-         Kokkos::deep_copy(fx_h, domain.m_nodes.m_fx) ;
-         Kokkos::deep_copy(fy_h, domain.m_nodes.m_fy) ;
-         Kokkos::deep_copy(fz_h, domain.m_nodes.m_fz) ;
+         // Host-staging fallback: reuse pre-allocated pinned mirrors.
+         auto& fx_h = g_comm.sbn_fx_h ;
+         auto& fy_h = g_comm.sbn_fy_h ;
+         auto& fz_h = g_comm.sbn_fz_h ;
+         {
+            ProfileScope sbnHostPullTimer(ProfileTimer::sbn_host_pull) ;
+            Kokkos::deep_copy(fx_h, domain.m_nodes.m_fx) ;
+            Kokkos::deep_copy(fy_h, domain.m_nodes.m_fy) ;
+            Kokkos::deep_copy(fz_h, domain.m_nodes.m_fz) ;
+         }
+         fields = { fx_h.data(), fy_h.data(), fz_h.data() } ;
+         g_comm.commPath = DomainComm::CommPath::host_staging ;
       }
-
-      std::vector<Real_t*> fields = { fx_h.data(), fy_h.data(), fz_h.data() } ;
 
       // Post receives before sending
       {
@@ -153,12 +162,16 @@ void LagrangeNodal(Domain& domain)
          CommSBN(domain, 3, fields) ;
       }
 
-      // Write accumulated forces back to device
-      {
-         ProfileScope sbnHostPushTimer(ProfileTimer::sbn_host_push) ;
-         Kokkos::deep_copy(domain.m_nodes.m_fx, fx_h) ;
-         Kokkos::deep_copy(domain.m_nodes.m_fy, fy_h) ;
-         Kokkos::deep_copy(domain.m_nodes.m_fz, fz_h) ;
+      if (g_comm.commPath == DomainComm::CommPath::host_staging) {
+         auto& fx_h = g_comm.sbn_fx_h ;
+         auto& fy_h = g_comm.sbn_fy_h ;
+         auto& fz_h = g_comm.sbn_fz_h ;
+         {
+            ProfileScope sbnHostPushTimer(ProfileTimer::sbn_host_push) ;
+            Kokkos::deep_copy(domain.m_nodes.m_fx, fx_h) ;
+            Kokkos::deep_copy(domain.m_nodes.m_fy, fy_h) ;
+            Kokkos::deep_copy(domain.m_nodes.m_fz, fz_h) ;
+         }
       }
 
       CalcAccelerationForNodes(domain, domain.numNode()) ;

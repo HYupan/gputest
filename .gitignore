@@ -1,15 +1,9 @@
-# build artifacts
-a.out
 build/
-build_profile/
-build_*/
-CMakeCache.txt
+build-*/
+build-local/
 CMakeFiles/
-cmake_install.cmake
-Makefile
-
-# macOS
-.DS_Store
-
-# editors
-.vscode/
+CMakeCache.txt
+*.o
+*.a
+*.so
+*.log

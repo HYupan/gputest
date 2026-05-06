@@ -1,6 +1,7 @@
 #include "lulesh-viscosity.h"
 #include "lulesh-comm.h"
 #include "lulesh-profile.h"
+#include "lulesh-runtime.h"
 
 /******************************************/
 
@@ -447,19 +448,30 @@ void CalcQForElems(Domain& domain, Kokkos::View<Real_t*> vnew)
          4. wait/unpack row+col ghosts → compute row/col-only boundary elements
          5. wait/unpack plane ghosts → compute plane-dependent boundary elements */
       {
-         // O-B: reuse pre-allocated mirrors — no per-step cudaMallocHost.
          auto& dxi_h   = g_comm.monoq_dxi_h ;
          auto& deta_h  = g_comm.monoq_deta_h ;
          auto& dzeta_h = g_comm.monoq_dzeta_h ;
+         std::vector<Real_t*> fields ;
 
+#ifdef KOKKOS_ENABLE_CUDA
+         if (RuntimeSupportsGpuDirect()) {
+            g_comm.commPath = DomainComm::CommPath::gpu_direct ;
+            {
+               ProfileScope monoqHostPullTimer(ProfileTimer::monoq_host_pull) ;
+               PrepareMonoQDeviceSendBuffer(domain) ;
+            }
+         } else
+#endif
          {
-            ProfileScope monoqHostPullTimer(ProfileTimer::monoq_host_pull) ;
-            Kokkos::deep_copy(dxi_h,   domain.m_elems.m_delv_xi)   ;
-            Kokkos::deep_copy(deta_h,  domain.m_elems.m_delv_eta)  ;
-            Kokkos::deep_copy(dzeta_h, domain.m_elems.m_delv_zeta) ;
+            g_comm.commPath = DomainComm::CommPath::host_staging ;
+            {
+               ProfileScope monoqHostPullTimer(ProfileTimer::monoq_host_pull) ;
+               Kokkos::deep_copy(dxi_h,   domain.m_elems.m_delv_xi)   ;
+               Kokkos::deep_copy(deta_h,  domain.m_elems.m_delv_eta)  ;
+               Kokkos::deep_copy(dzeta_h, domain.m_elems.m_delv_zeta) ;
+            }
+            fields = { dxi_h.data(), deta_h.data(), dzeta_h.data() } ;
          }
-
-         std::vector<Real_t*> fields = { dxi_h.data(), deta_h.data(), dzeta_h.data() } ;
 
          {
             ProfileScope monoqPostTimer(ProfileTimer::monoq_post, false) ;
@@ -502,6 +514,8 @@ void CalcQForElems(Domain& domain, Kokkos::View<Real_t*> vnew)
                                          g_comm.planeBoundaryElems,
                                          "CalcMonotonicQForElems_plane_boundary") ;
          }
+
+         g_comm.commPath = DomainComm::CommPath::host_staging ;
       }
 #else
       // P2: non-MPI path uses direct RangePolicy — no index array allocation

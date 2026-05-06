@@ -46,4 +46,14 @@ void CommMonoQPlane(Domain& domain,
                     DomainComm::buffer_type deta_h,
                     DomainComm::buffer_type dzeta_h);
 
+// GPU-direct migration step for SBN:
+// pack local nodal force face data on device into the pre-allocated device send
+// buffer, then let CUDA-aware MPI transport it directly.
+void PrepareSBNDeviceSendBuffer(Domain& domain);
+
+// GPU-direct migration step for MonoQ:
+// pack local delv_* face data on device into the pre-allocated device send
+// buffer, then let the existing transport layer stage/send it.
+void PrepareMonoQDeviceSendBuffer(Domain& domain);
+
 #endif  // USE_MPI

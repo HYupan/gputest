@@ -231,14 +231,8 @@ int main(int argc, char *argv[])
       elapsed_time = (double)(end.tv_sec - start.tv_sec) + ((double)(end.tv_usec - start.tv_usec))/1000000 ;
       double elapsed_timeG = elapsed_time ;
 #if USE_MPI
-      Kokkos::View<double, Kokkos::HostSpace> elapsed_send("elapsed_send") ;
-      Kokkos::View<double, Kokkos::HostSpace> elapsed_recv("elapsed_recv") ;
-      elapsed_send() = elapsed_time ;
-      elapsed_recv() = 0.0 ;
-      KokkosComm::Experimental::reduce(WorldComm(), elapsed_send, elapsed_recv, 0, KokkosComm::Max{}).wait() ;
-      if (myRank == 0) {
-         elapsed_timeG = elapsed_recv() ;
-      }
+      elapsed_timeG =
+         ReduceHostDoubleToRoot(elapsed_time, 0, RuntimeReduceOp::max) ;
 #endif
 
       if ((myRank == 0) && (opts.quiet == 0)) {
